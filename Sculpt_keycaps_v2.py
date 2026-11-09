@@ -1,7 +1,5 @@
-#!/usr/bin/env python3
-
 # =============================================================================
-# Sculpt – Parametric Keycap Generator by Ergohaven
+# Sculpt - Parametric Keycap Generator by Ergohaven
 # =============================================================================
 
 import math
@@ -11,6 +9,9 @@ from functools import lru_cache
 from typing import List, Optional, Tuple
 
 import cadquery as cq
+from OCP.BRepIntCurveSurface import BRepIntCurveSurface_Inter
+from OCP.gp import gp_Lin
+
 from OCP.BRepBuilderAPI import BRepBuilderAPI_GTransform, BRepBuilderAPI_Transform
 from OCP.BRepFilletAPI import BRepFilletAPI_MakeFillet
 from OCP.gp import (
@@ -46,7 +47,8 @@ STEM_BASE_SPACING = 11.0                 # Multi-post spacing in mm.
 STEM_KEY_WIDTH = 18.0                    # Reference key width for stem placement.
 STEM_BASE_LIFT = 0.0                     # Stem lift above the local base in mm.
 STEM_WING_BREADTH = 4.1                  # Cross wing breadth in mm.
-STEM_WING_THICKNESS = 1.17               # Cross wing thickness in mm.
+STEM_WING_THICKNESS = 1.14               # Cross wing thickness in mm.
+STEM_OUTER_DIAMETER = 5.49               # Outer stem cylinder diameter in mm.
 
 
 # Keycap tuning parameters.
@@ -55,64 +57,72 @@ LAYOUT_DIMPLE_DEPTH = 1.2                # Top dimple depth in mm.
 DEFAULT_FACE_TILT = 0.0                  # Extra local face tilt in degrees.
 KEYCAP_BOOT_HEIGHT = 3.0                 # Keycap boot height in mm.
 STEM_BOOT_HEIGHT = 3.2                   # Stem boot height in mm.
-MAX_KEY_HEIGHT = 7.0                     # Sweep-derived maximum height in mm.
-MIN_KEY_HEIGHT = 4.0                     # Sweep-derived minimum height in mm.
+KEYCAP_SKIRT_BOTTOM_LIFT = 0.5           # Raise the actual keycap skirt bottom in mm.
+STEM_BODY_CONTACT_OVERLAP = 0.15         # Small stem overlap into the shifted body cavity.
 SYMBOL_DEPTH = -3.25                     # Inner wall legend depth in mm.
 LAYOUT_COLUMNS = 7                       # Matrix column count.
 LAYOUT_ROWS = 5                          # Matrix row count.
 
 
-# Matrix sweep angles as (pitch, yaw) in degrees.
+# Left-hand tilt matrix: rows are A, B, C, D and T (matrix thumbs);
+# cells within each row represent keys from left to right.
+# Each (pitch, yaw) pair sets longitudinal and lateral tilt in degrees.
+# KEY_FACE_TILT is added to pitch; set KEY_HEIGHT to zero to disable a key.
+# The right half is mirrored automatically.
 KEY_ANGLES: List[List[Tuple[float, float]]] = [
-    [(9.0, 5.5), (9.0, 6.5), (9.0, 2.5), (9.0, -2.5), (9.0, -7.5), (9.0, -7.5), (0.0, -0.0)],
-    [(6.0, 6.0), (6.0, 7.0), (6.0, 2.5), (6.0, -2.5), (6.0, -7.5), (6.0, -7.5), (0.0, -0.0)],
-    [(-3.0, 6.0), (-3.0, 7.0), (-3.0, 2.5), (-3.0, -2.5), (-3.0, -7.5), (-3.0, -7.5), (-0.0, -0.0)],
-    [(-9.0, 5.5), (-9.0, 7.0), (-9.0, 2.5), (-9.0, -2.5), (-9.0, -7.5), (-9.0, -7.5), (-9.0, -8.0)],
-    [(-0.0, 0.0), (-0.0, 0.0), (-8.0, 2.5), (-8.0, -2.5), (-0.0, -0.0), (-0.0, -0.0), (-0.0, -0.0)],
+    # A
+    [(  9.0,   5.5), (  9.0,   6.5), (  9.0,   2.5), (  9.0,  -2.5), (  9.0,  -7.5), (  9.0,  -7.5), (  0.0,   0.0)],
+    # B
+    [(  6.0,   6.0), (  6.0,   7.0), (  6.0,   2.5), (  6.0,  -2.5), (  6.0,  -7.5), (  6.0,  -7.5), (  0.0,   0.0)],
+    # C
+    [( -3.0,   6.0), ( -3.0,   7.0), ( -3.0,   2.5), ( -3.0,  -2.5), ( -3.0,  -7.5), ( -3.0,  -7.5), (  0.0,   0.0)],
+    # D
+    [( -9.0,   5.5), ( -9.0,   7.0), ( -9.0,   2.5), ( -9.0,  -2.5), ( -9.0,  -7.5), ( -9.0,  -7.5), (  0.0,   0.0)],
+    # T
+    [(  0.0,   0.0), (  0.0,   0.0), ( -8.0,   2.5), ( -8.0,  -2.5), (  0.0,   0.0), (  0.0,   0.0), (  0.0,   0.0)],
 ]
 
 
 # Additional local top-surface tilt per key.
 KEY_FACE_TILT: List[List[float]] = [
-    [4.0, 4.0, 4.0, 4.0, 4.0, 4.0, 0.0],
-    [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 0.0],
-    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
-    [-4.0, -4.0, -4.0, -4.0, -4.0, -4.0, -4.0],
-    [0.0, 0.0, -4.0, -4.0, 0.0, 0.0, 0.0],
+    # A
+    [  4.0,   4.0,   4.0,   4.0,   4.0,   4.0,   0.0],
+    # B
+    [  2.0,   2.0,   2.0,   2.0,   2.0,   2.0,   0.0],
+    # C
+    [  0.0,   0.0,   0.0,   0.0,   0.0,   0.0,   0.0],
+    # D
+    [ -4.0,  -4.0,  -4.0,  -4.0,  -4.0,  -4.0,   0.0],
+    # T
+    [  0.0,   0.0,  -4.0,  -4.0,   0.0,   0.0,   0.0],
 ]
 
 
-# Explicit per-key heights in mm. Use None to keep sweep-derived height.
+# Explicit per-key heights in mm. Use None to keep sweep-derived height. 0 = disabled.
 KEY_HEIGHT: List[List[Optional[float]]] = [
-    [13.0, 11.0, 9.0, 9.0, 11.0, 13.0, 0.0],
-    [10.4, 7.9, 5.9, 5.7, 7.9, 10.4, 0.0],
-    [9.8, 7.3, 5.0, 5.0, 6.8, 9.3, 0.0],
-    [12.0, 10.0, 8.0, 8.0, 9.5, 11.8, 13.8],
-    [0.0, 0.0, 11.0, 11.0, 0.0, 0.0, 0.0],
+    # A
+    [ 13.0,  11.0,   9.0,   9.0,  11.0,  13.0,   0.0],
+    # B
+    [ 10.4,   7.9,   5.9,   5.7,   7.9,  10.4,   0.0],
+    # C
+    [  9.8,   7.3,   5.0,   5.0,   6.8,   9.3,   0.0],
+    # D
+    [ 12.0,  10.0,   8.0,   8.0,   9.5,  11.8,   0.0],
+    # T
+    [  0.0,   0.0,  11.0,  11.0,   0.0,   0.0,   0.0],
 ]
 
 
 # Keycap tuning parameters.
-THUMB_HEIGHTS: Tuple[float, float, float, float] = (9.0, 10.5, 12.0, 0.0)  # Thumb key heights in mm.
+THUMB_HEIGHTS   = (     9.0    ,     10.5    ,     12.0    ,      0.0    )      # Thumb key heights in mm.
+THUMB_FACE_TILT = [     2.0    ,      2.0    ,      2.0    ,      0.0    ]      # Extra local thumb face tilt in degrees.
+THUMB_SWEEP     = [  (8, 5.0)  ,   (8, 6.0)  ,   (8, 7.0)  ,   (0, 0.0)  ]      # Thumb sweep angles as (pitch, yaw).
 
 
-# Keycap tuning parameters.
-THUMB_SWEEP = [(8, 5.0), (8, 6.0), (8, 7.0), (0, 0.0)]                     # Thumb sweep angles as (pitch, yaw).
-
-
-# Keycap tuning parameters.
-THUMB_FACE_TILT = [2.0, 2.0, 2.0, 0.0]                                       # Extra local thumb face tilt in degrees.
-
-
+# Build mode: left / right / both.
 MODE = "left"
-QUALITY = "production"
-INCLUDE_FN_ROW = False
 
-
-_QUALITY_PRESETS = {
-    "draft":      {"slices": 8},
-    "production": {"slices": 30},
-}
+# =============================================================================
 
 
 def _trace(_name: str):
@@ -155,6 +165,7 @@ class StemConfig:
     base_lift: float = STEM_BASE_LIFT
     wing_breadth: float = STEM_WING_BREADTH
     wing_thickness: float = STEM_WING_THICKNESS
+    outer_diameter: float = STEM_OUTER_DIAMETER
 
 
 @dataclass(frozen=True)
@@ -165,8 +176,10 @@ class LayoutConfig:
     face_tilt: float = DEFAULT_FACE_TILT
     boot_keycap: float = KEYCAP_BOOT_HEIGHT
     boot_stem: float = STEM_BOOT_HEIGHT
-    max_height: float = MAX_KEY_HEIGHT
-    min_height: float = MIN_KEY_HEIGHT
+
+
+    max_height: float = 7.0
+    min_height: float = 4.0
     thumb_heights: Tuple[float, float, float, float] = THUMB_HEIGHTS
     symbol_depth: float = SYMBOL_DEPTH
     columns: int = LAYOUT_COLUMNS
@@ -198,6 +211,89 @@ KC = KeycapConfig()
 SC = StemConfig()
 LC = LayoutConfig()
 LG = LegendConfig()
+
+
+QUALITY = "production"
+INCLUDE_FN_ROW = False
+_QUALITY_PRESETS = {
+    "draft":      {"slices": 8},
+    "production": {"slices": 30},
+}
+
+
+STEM_BODY_FILLET_RADIUS = 1.0
+STEM_JUNCTION_REPORT = {}
+SUPPORT_NOTCH_WIDTH = 2.0
+SUPPORT_NOTCH_HEIGHT = 2.0
+SUPPORT_NOTCH_INNER_MARGIN = 0.5
+SUPPORT_TARGET_TILT = 25.0
+SUPPORT_ROW_SPREAD_LIMIT = 5.0
+SUPPORT_ROW_PRINT_SIGNS: Tuple[int, ...] = (1, 1, 1, -1, -1)
+SUPPORT_THUMB_PRINT_SIGN = 1
+SUPPORT_ANGLE_REPORT = {}
+
+
+def _support_face_normal(pitch, yaw, face_tilt, roll=0.0):
+    values = tuple(float(v) for v in (pitch, yaw, face_tilt, roll))
+    if not all(math.isfinite(v) for v in values):
+        raise ValueError("Support calculation needs finite face angles")
+    p, y, z = map(math.radians, (values[0] + values[2], values[1], values[3]))
+    return (math.cos(z)*math.sin(y)*math.cos(p) + math.sin(z)*math.sin(p),
+            math.sin(z)*math.sin(y)*math.cos(p) - math.cos(z)*math.sin(p),
+            math.cos(y)*math.cos(p))
+
+
+def _required_support_angle(pitch, yaw, face_tilt, print_sign, roll=0.0):
+    if print_sign not in (-1, 1):
+        raise ValueError("Support print sign must be +1 or -1")
+    target = float(SUPPORT_TARGET_TILT)
+    if not math.isfinite(target) or not 0.0 < target < 80.0:
+        raise ValueError("Support target tilt must be between 0 and 80 degrees")
+    nx, ny, nz = _support_face_normal(pitch, yaw, face_tilt, roll)
+    if nz <= 1e-8:
+        raise ValueError("Support calculation requires an upward-facing top reference plane")
+    radius = math.hypot(ny, nz)
+    target_cosine = math.cos(math.radians(target))
+    if radius + 1e-12 < target_cosine:
+        minimum = math.degrees(math.asin(min(1.0, abs(nx))))
+        raise ValueError(f"Cannot reach {target:g} degrees with a longitudinal support: minimum lateral inclination is {minimum:.3f} degrees")
+    delta = math.acos(max(-1.0, min(1.0, target_cosine/radius)))
+    phase = math.atan2(ny, nz)
+    for side in (print_sign, -print_sign):
+        signed_angle = math.degrees(phase + side*delta)
+        if abs(signed_angle) < 80.0:
+            return 0.0 if abs(signed_angle) < 1e-8 else signed_angle
+    raise ValueError("Target inclination requires a support angle outside the supported +/-80-degree range")
+
+
+def _support_group(angles, tilts, heights, print_sign):
+    if not (len(angles) == len(tilts) == len(heights)):
+        raise ValueError("Support group angle, tilt and height counts must match")
+    limit = float(SUPPORT_ROW_SPREAD_LIMIT)
+    if not math.isfinite(limit) or limit < 0.0:
+        raise ValueError("Support row spread limit must be finite and nonnegative")
+    required = {}
+    for i, (pair, tilt, height) in enumerate(zip(angles, tilts, heights)):
+        if height is not None and height > 0.0:
+            required[i] = _required_support_angle(pair[0], pair[1], tilt, print_sign)
+    plans: List[Optional[dict]] = [None]*len(angles)
+    if not required:
+        return plans
+    spread = max(required.values()) - min(required.values())
+    use_mean = spread <= limit + 1e-9
+    mean = sum(required.values())/len(required)
+    for i, requested in required.items():
+        chosen = mean if use_mean else requested
+        chosen = 0.0 if abs(chosen) < 1e-8 else chosen
+        direction = (1 if chosen > 0.0 else -1) if chosen else print_sign
+        nx, ny, nz = _support_face_normal(angles[i][0], angles[i][1], tilts[i])
+        beta = math.radians(chosen)
+        actual = math.degrees(math.acos(max(-1.0, min(1.0, ny*math.sin(beta) + nz*math.cos(beta)))))
+        plans[i] = dict(angle=abs(chosen), direction=direction,
+                        signed_angle=chosen, required_signed_angle=requested,
+                        spread=spread, mode="row_mean" if use_mean else "individual",
+                        target_tilt=SUPPORT_TARGET_TILT, final_tilt=actual)
+    return plans
 
 
 def _apply_dimple_to_wire(wire: cq.Wire, dimple_depth: float) -> cq.Wire:
@@ -918,7 +1014,7 @@ def _stem_post_single(sc: StemConfig, height: float,
                       lift: float, x_off: float = 0.0) -> cq.Workplane:
 
 
-    d = sc.wing_breadth + sc.wing_thickness
+    d = sc.outer_diameter
     r = d / 2.0
 
     post = (cq.Workplane("XY")
@@ -954,7 +1050,7 @@ def make_stem_post(sc: StemConfig, height: float,
 
 def _root_base_geometry(sc: StemConfig, height: float, x_off: float = 0.0) -> cq.Workplane:
 
-    scale_factor = 3 + height / (sc.wing_breadth + sc.wing_thickness)
+    scale_factor = 3 + height / sc.outer_diameter
     r_off = sc.wing_thickness * 2.0
     delta = -sc.wing_thickness
     eff = sc.wing_breadth + 2.0 * (r_off + delta)
@@ -970,7 +1066,7 @@ def _root_base_geometry(sc: StemConfig, height: float, x_off: float = 0.0) -> cq
 
 def _root_transition(sc: StemConfig, x_off: float = 0.0) -> cq.Workplane:
 
-    d = sc.wing_breadth + sc.wing_thickness
+    d = sc.outer_diameter
     return (cq.Workplane("XY")
             .transformed(offset=(x_off, 0, -sc.wing_thickness))
             .circle(d / 2.0)
@@ -994,9 +1090,9 @@ def make_root_geometry(sc: StemConfig, height: float,
     if height < 0.1:
         return cq.Workplane("XY")
 
-    d = sc.wing_breadth + sc.wing_thickness
+    d = sc.outer_diameter
     t = sc.wing_thickness
-    vent_y = sc.wing_breadth + sc.wing_thickness
+    vent_y = sc.outer_diameter
 
     if spacing == 0:
         well = _root_base_geometry(sc, height)
@@ -1084,7 +1180,7 @@ def make_stem(sc: StemConfig, height: float,
 
     ext_h = height - lift - stem_h
     if ext_h > 0.1:
-        d = sc.wing_breadth + sc.wing_thickness
+        d = sc.outer_diameter
         r = d / 2.0
         if spacing == 0:
             ext = (cq.Workplane("XY")
@@ -1113,7 +1209,7 @@ def make_stem_boot(sc: StemConfig, lift: float,
     if lift <= 0:
         return None
     t = sc.wing_thickness
-    stem_d = sc.wing_breadth + sc.wing_thickness
+    stem_d = sc.outer_diameter
     stem_r = stem_d / 2.0
     foot_r = stem_r + t
     foot_h = min(t, lift * 0.1)
@@ -1186,7 +1282,8 @@ def make_stem_boot(sc: StemConfig, lift: float,
 
 @_trace("make_keycap_boot")
 def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
-                     lift: float = 2.0, support_top_thin: float = 0.8) -> Optional[cq.Solid]:
+                     lift: float = 2.0, support_top_thin: float = 0.8,
+                     top_extension: float = 0.0) -> Optional[cq.Solid]:
 
 
     if lift <= 0:
@@ -1230,6 +1327,8 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
     gap    = 0.075
     uth    = (lift - lift * 0.88) * 2.0
     tine_h = lift - uth
+    upper_h = uth + max(0.0, top_extension)
+    clip_h = lift + max(0.0, top_extension)
 
     fin_w   = max(w * 0.038, 0.22)
     u_fin_w = max(fin_w * 0.5, 0.12)
@@ -1261,10 +1360,10 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
                         .finalize().extrude(tine_h))
         clip_outer_u = (cq.Workplane("XY").sketch()
                         .rect(clip_ow, clip_oh).vertices().fillet(clip_ocr)
-                        .finalize().extrude(lift))
+                        .finalize().extrude(clip_h))
         clip_inner_u = (cq.Workplane("XY").sketch()
                         .rect(inner_w, inner_h).vertices().fillet(icr)
-                        .finalize().extrude(lift))
+                        .finalize().extrude(clip_h))
 
     def _clip_group(blk, is_upper=False):
         co = clip_outer_u if is_upper else clip_outer_h
@@ -1339,7 +1438,7 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
                     yedge  = (hy - gap) if side == '+Y' else -(hy - gap)
                     fy_ctr = yedge - (fin_depth_y * 0.85 / 2.0) * (1.0 if yedge > 0 else -1.0)
                     ublk = (cq.Workplane("XY")
-                            .box(u_fin_w, fin_depth_y * 0.85, uth,
+                            .box(u_fin_w, fin_depth_y * 0.85, upper_h,
                                  centered=(True, True, False))
                             .translate((xpos, fy_ctr, tine_h)))
                 else:
@@ -1347,7 +1446,7 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
                     xedge  = (hx - gap) if side == '+X' else -(hx - gap)
                     fx_ctr = xedge - (fin_depth_x * 0.85 / 2.0) * (1.0 if xedge > 0 else -1.0)
                     ublk = (cq.Workplane("XY")
-                            .box(fin_depth_x * 0.85, u_fin_w, uth,
+                            .box(fin_depth_x * 0.85, u_fin_w, upper_h,
                                  centered=(True, True, False))
                             .translate((fx_ctr, ypos, tine_h)))
                 upper_side_fins = upper_side_fins.union(ublk)
@@ -1361,7 +1460,7 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
                 cy  = sy_s * (clip_oh / 2.0 - corner_diag * 0.5)
                 ang = 45.0 if sx_s * sy_s > 0 else -45.0
                 ublk = (cq.Workplane("XY")
-                        .box(corner_fin_len * 0.85, u_fin_w, uth,
+                        .box(corner_fin_len * 0.85, u_fin_w, upper_h,
                              centered=(True, True, False))
                         .translate((cx, cy, tine_h))
                         .rotate((cx, cy, tine_h), (cx, cy, tine_h + 1), ang))
@@ -1392,7 +1491,7 @@ def make_keycap_boot(kc: KeycapConfig, unit: float = 1.0,
         with _trace_block("make_keycap_boot.boot_cut_shape"):
             boot_cut = (cq.Workplane("XY").sketch()
                         .rect(boot_cut_w, boot_cut_h).vertices().fillet(_bcr)
-                        .finalize().extrude(lift))
+                        .finalize().extrude(clip_h))
         try:
             with _trace_block("make_keycap_boot.boot_cut_apply"):
                 result = result.cut(boot_cut)
@@ -1599,6 +1698,161 @@ def _make_homing_bump(kc: KeycapConfig, n: int,
         return None
 
 
+def _cut_wide_support_notches(wedge: cq.Workplane,
+                              inner_width: float, inner_depth: float,
+                              half_depth: float, support_height: float,
+                              side: float) -> cq.Workplane:
+    width = SUPPORT_NOTCH_WIDTH
+    height = SUPPORT_NOTCH_HEIGHT
+    margin = SUPPORT_NOTCH_INNER_MARGIN
+    if width <= 0.0 or height <= 0.0:
+        raise ValueError("Support notch dimensions must be positive")
+    center_x = inner_width * 0.5 - width * 0.5 - margin
+    if center_x <= width * 0.5 or support_height <= height:
+        raise ValueError("Support is too small for two separate bottom notches")
+
+    depth = 2.0 * (half_depth - inner_depth * 0.5 + 0.1)
+    if depth <= 0.0:
+        raise ValueError("Invalid wide-support wall thickness")
+
+    angle = -side * math.degrees(math.atan2(support_height, 2.0 * half_depth))
+    depth = depth / math.cos(math.radians(angle)) + 2.0 * height
+    epsilon = 0.001
+    for sign in (-1.0, 1.0):
+        tool = (cq.Workplane("XY")
+                .box(width, depth, height + epsilon,
+                     centered=(True, True, False))
+                .translate((0, 0, -epsilon))
+                .rotate((0, 0, 0), (1, 0, 0), angle)
+                .translate((sign * center_x, side * half_depth,
+                            -support_height)))
+        wedge = wedge.cut(tool)
+    return wedge
+
+
+def _standard_stem_seat(body, stems, cavity, sc, lift, radius=1., label=''):
+    if cavity is None:
+        raise ValueError("Original cavity required to protect the outer shell")
+    if len(stems)!=1:
+        raise ValueError('Standard junction currently requires a single stem')
+    r=sc.outer_diameter/2
+    ray=BRepIntCurveSurface_Inter()
+    def floor(x,y):
+
+        ray.Init(body.wrapped, gp_Lin(gp_Pnt(x,y,-100),gp_Dir(0,0,1)), 1e-7)
+        zs=[]
+        while ray.More():
+            z=ray.Pnt().Z()
+            if z>lift+.01:
+                zs.append(z)
+            ray.Next()
+        if not zs:raise ValueError('Missing inner roof above stem junction')
+        return min(zs)
+    a=b=0.
+
+    for iteration in range(3):
+        slope=math.hypot(a,b)
+        rp=r+radius*(math.sqrt(1+slope*slope)+slope)+.04
+        points=[]
+        for fraction in (0., .3333333333, .6666666667, 1.):
+            rr=r+(rp-r)*fraction
+            for i in range(48):
+                t=2*math.pi*i/48;x=rr*math.cos(t);y=rr*math.sin(t)
+                points.append((x,y,floor(x,y)))
+        a=sum(x*z for x,y,z in points)/sum(x*x for x,y,z in points)
+        b=sum(y*z for x,y,z in points)/sum(y*y for x,y,z in points)
+
+    delta=.1
+    for iteration in range(6):
+        candidates=[(a+ix*delta,b+iy*delta) for ix in range(-2,3) for iy in range(-2,3)]
+        a,b=max(candidates,key=lambda ab:min(z-ab[0]*x-ab[1]*y for x,y,z in points))
+        delta/=3.
+    slope=math.hypot(a,b)
+    rp=r+radius*(math.sqrt(1+slope*slope)+slope)+.04
+    samples=[]
+    for fraction in (0.,.25,.5,.75,1.):
+        rr=r+(rp-r)*fraction
+        for i in range(64):
+            t=2*math.pi*i/64;x=rr*math.cos(t);y=rr*math.sin(t)
+            samples.append(floor(x,y)-a*x-b*y)
+    h=min(samples)-.005
+
+    normal=cq.Vector(-a,-b,1).normalized()
+    plane=cq.Plane(origin=(0,0,h),xDir=(1,0,a),normal=normal)
+    above=cq.Workplane(plane).rect(40,40).extrude(40).val()
+    low=lift-2.0
+    if h-r*slope-radius*(math.sqrt(1+slope*slope)+slope) <= lift+.6:
+        raise ValueError('Not enough stem height for standard R1 junction')
+    blank=cq.Workplane('XY').circle(rp).extrude(40).translate((0,0,low)).val().intersect(above)
+    post=cq.Workplane('XY').circle(r).extrude(40).translate((0,0,low)).val()
+    mock=blank.fuse(post).clean()
+    edges=[e for e in mock.Edges() if e.geomType()!='LINE' and e.BoundingBox().zmin>low+.01 and e.BoundingBox().zmax<low+39 and all(abs(math.hypot(p.x,p.y)-r)<1e-5 for p in [e.positionAt(t) for t in (0,.2,.4,.6,.8,1)])]
+    if not edges:raise ValueError('No standard planar junction edge')
+    rounded=mock.fillet(radius,edges)
+
+    core=cq.Workplane('XY').circle(r).extrude(80).translate((0,0,low-1)).val()
+
+
+    guard=cq.Workplane('XY').circle(r-1e-5).extrude(80).translate((0,0,low-1)).val()
+    errors=[]
+    for seam_angle in (90.0, 37.0, 173.0):
+        try:
+            tool=core.rotate((0,0,0),(0,0,1),seam_angle)
+            collar=rounded.cut(tool).intersect(cavity)
+            if not collar.isValid() or not collar.Solids():
+                raise ValueError('Invalid external stem collar')
+            intrusion=collar.intersect(guard)
+            if not intrusion.isValid() or intrusion.Volume()>1e-7:
+                raise ValueError('External collar intrudes into protected stem core')
+            joined=body.fuse(*stems,collar).clean()
+            if not joined.isValid() or len(joined.Solids())!=1:
+                raise ValueError('Invalid standard junction')
+            break
+        except Exception as exc:
+            errors.append(str(exc))
+    else:
+        raise ValueError('Cannot construct a core-safe stem collar: '+ '; '.join(errors))
+    return joined.Solids()[0],dict(radius=radius,pad_radius=rp,plane_height=h,plane_slope=(a,b),max_sample_pad_depth=max(samples)-h,added_volume=collar.Volume(),core_clearance_verified=True,core_cut_seam_deg=seam_angle)
+
+
+def _join_stem_to_body(body, stems, sc, spacing, lift, label="", cavity=None):
+    joined = body.fuse(*stems).clean()
+    if not joined.isValid() or len(joined.Solids()) != 1:
+        raise ValueError("Stem and cap must fuse into one valid solid")
+    radius = STEM_BODY_FILLET_RADIUS
+    if not math.isfinite(radius) or radius < 0:
+        raise ValueError("STEM_BODY_FILLET_RADIUS must be finite and nonnegative")
+    if radius == 0:
+        return joined.Solids()[0]
+    centers = [0.0] if spacing == 0 else [-spacing, 0.0, spacing]
+    outer_radius = sc.outer_diameter * 0.5
+    edges = []
+    for edge in joined.Edges():
+        if edge.geomType() == "LINE" or edge.BoundingBox().zmin <= lift + 1e-4:
+            continue
+        samples = [edge.positionAt(t) for t in (0., .2, .4, .6, .8, 1.)]
+        if any(all(abs(math.hypot(p.x - x, p.y) - outer_radius) < 1e-4
+                   for p in samples) for x in centers):
+            edges.append(edge)
+    if not edges:
+        raise ValueError("No outer stem-to-cap junction edges found for fillet")
+    try:
+        rounded = joined.fillet(radius, edges)
+        if not rounded.isValid() or len(rounded.Solids()) != 1:
+            raise ValueError("Invalid fillet solid")
+        if rounded.Volume() <= joined.Volume():
+            raise ValueError("Expected additive concave stem blend")
+        STEM_JUNCTION_REPORT[label] = {"mode": "direct", "radius": radius}
+        return rounded.Solids()[0]
+    except Exception:
+
+        rounded, info = _standard_stem_seat(body, stems, cavity, sc, lift, radius, label)
+        info["mode"] = "local_seat"
+        STEM_JUNCTION_REPORT[label] = info
+        print(f"[stem junction] {label or 'key'}: standard local seat, R{radius:g} mm")
+        return rounded
+
+
 @_trace("build_keycap")
 def build_keycap(
     kc: KeycapConfig = KC,
@@ -1612,10 +1866,15 @@ def build_keycap(
     face_tilt: float = 0.0,
     inner_label: str = "",
     homing_bump: bool = False,
+    support_angle: Optional[float] = None,
+    support_direction: Optional[int] = None,
 ) -> List[cq.Solid]:
 
 
     kb_h, sb_h = boot
+    skirt_lift = max(0.0, min(KEYCAP_SKIRT_BOTTOM_LIFT, max(face_offset[2] - 0.1, 0.0)))
+    skirt_z_base = kb_h + skirt_lift
+    skirt_face_offset = (face_offset[0], face_offset[1], face_offset[2] - skirt_lift)
     parts: List[cq.Solid] = []
 
 
@@ -1629,25 +1888,36 @@ def build_keycap(
 
 
     with _trace_block("build_keycap.keycap_boot_build"):
-        kb = make_keycap_boot(kc, unit, kb_h, kc.support_top_thin)
+        kb = make_keycap_boot(kc, unit, kb_h, kc.support_top_thin,
+                              top_extension=skirt_lift)
     if kb is not None:
         parts.append(kb)
 
 
     with _trace_block("build_keycap.cavity_build_once"):
-        cav_sol = build_cavity_solid(kc, n, face_offset, face_angle, unit, kb_h,
+        cav_sol = build_cavity_solid(kc, n, skirt_face_offset, face_angle, unit, skirt_z_base,
                                      dimple_depth=dimple_depth, face_tilt=face_tilt)
+        stem_contact_delta = (
+            skirt_lift * (1.0 - kc.cavity) + STEM_BODY_CONTACT_OVERLAP
+        ) / max(kc.cavity, 0.001)
+        stem_clip_face_offset = (
+            face_offset[0],
+            face_offset[1],
+            face_offset[2] + stem_contact_delta,
+        )
+        stem_clip_sol = build_cavity_solid(kc, n, stem_clip_face_offset, face_angle, unit, kb_h,
+                                           dimple_depth=dimple_depth, face_tilt=face_tilt)
 
 
     if inner_label:
         with _trace_block("build_keycap.inner_label_build"):
-            lbl_solid = _make_inner_label_solid(inner_label, kb_h, cav_scaled=cav_sol,
-                                                 kc=kc, n=n, face_offset=face_offset,
+            lbl_solid = _make_inner_label_solid(inner_label, skirt_z_base, cav_scaled=cav_sol,
+                                                 kc=kc, n=n, face_offset=skirt_face_offset,
                                                  face_angle=face_angle)
     else:
         lbl_solid = []
     with _trace_block("build_keycap.body_build"):
-        body = keycap_body(kc, n, face_offset, face_angle, unit, kb_h, dimple_depth,
+        body = keycap_body(kc, n, skirt_face_offset, face_angle, unit, skirt_z_base, dimple_depth,
                            face_tilt=face_tilt,
                            cavity_solid=cav_sol,
                            inner_label_solids=lbl_solid)
@@ -1655,7 +1925,7 @@ def build_keycap(
 
     if homing_bump:
         with _trace_block("build_keycap.homing_bump_build"):
-            hb = _make_homing_bump(kc, n, face_offset, face_angle, kb_h,
+            hb = _make_homing_bump(kc, n, skirt_face_offset, face_angle, skirt_z_base,
                                    dimple_depth=dimple_depth, face_tilt=face_tilt)
         if hb is not None:
             try:
@@ -1668,6 +1938,7 @@ def build_keycap(
 
                 parts.append(hb)
 
+    body_index = len(parts)
     parts.append(body)
 
 
@@ -1675,11 +1946,11 @@ def build_keycap(
     stem_extra_h = face_offset[2] + kc.base_width
     with _trace_block("build_keycap.stem_build"):
         stem_wp = make_stem(sc, height=stem_extra_h, spacing=spacing, lift=sb_h)
-    if cav_sol is not None:
+    if stem_clip_sol is not None:
         try:
             with _trace_block("build_keycap.stem_clip"):
                 stem_clipped = (cq.Workplane("XY").add(stem_wp)
-                                .intersect(cq.Workplane("XY").add(cav_sol)))
+                                .intersect(cq.Workplane("XY").add(stem_clip_sol)))
                 for s in stem_clipped.solids().vals():
                     parts.append(s)
         except Exception:
@@ -1690,6 +1961,11 @@ def build_keycap(
             parts.append(s)
 
 
+    with _trace_block("build_keycap.stem_body_fillet"):
+        functional_body = _join_stem_to_body(
+            body, parts[body_index + 1:], sc, spacing, sb_h, inner_label, cav_sol)
+        parts[body_index:] = [functional_body]
+
     th_w = kc.base_width + kc.base_r * 2.0
     tw_w = th_w * max(unit, 1.0)
     hx_w = tw_w / 2.0
@@ -1699,13 +1975,22 @@ def build_keycap(
     yaw   = face_angle[1]
 
 
-    if abs(pitch) > 5.0:
-        a_p = abs(pitch) + 10.0
-        sp  = 1.0 if pitch > 0 else -1.0
+    if support_angle is None:
+        print_sign = -1 if pitch < -5.0 else 1
+        signed_angle = _required_support_angle(pitch, yaw, face_tilt, print_sign, face_angle[2])
+        a_p = abs(signed_angle)
+        sp = (1 if signed_angle > 0.0 else -1) if signed_angle else print_sign
     else:
-        a_p = 25.0
-        sp  = 1.0
-
+        a_p = float(support_angle)
+        sp = -1 if pitch < -5.0 else 1
+    if support_direction is not None:
+        if support_direction not in (-1, 1):
+            raise ValueError("support_direction must be +1 or -1")
+        sp = float(support_direction)
+    if not math.isfinite(a_p) or not 0.0 <= a_p < 80.0:
+        raise ValueError("support_angle must be finite, nonnegative and below 80 degrees")
+    if a_p < 1e-8:
+        return parts
     h_p = th_w * math.tan(math.radians(a_p))
 
 
@@ -1773,13 +2058,18 @@ def build_keycap(
         except Exception:
             pass
 
+    if cut_w > 1.0 and cut_h > 1.0:
+        with _trace_block("build_keycap.wide_support_notches"):
+            wedge = _cut_wide_support_notches(
+                wedge, cut_w, cut_h, hy_w, h_p, sp)
+
     with _trace_block("build_keycap.wedge_unpack"):
         for s in wedge.solids().vals():
             parts.append(s)
 
 
     t_sb = sc.wing_thickness
-    stem_d_sb = sc.wing_breadth + sc.wing_thickness
+    stem_d_sb = sc.outer_diameter
     stem_r_sb = stem_d_sb / 2.0
     bar_t_sb = max(t_sb * 0.4, 0.3)
     inner_r_ext = max(stem_r_sb - bar_t_sb, sc.wing_breadth / 2.0)
@@ -1881,18 +2171,40 @@ def build_keycap_compound(
     return cq.Compound.makeCompound(solids)
 
 
-def _reach_fn_row(i: int, h: float) -> Tuple[float, float, float]:
-    return (3.75 - i * 1.5, -4.0, h)
+def _validate_k4_matrix(matrix, lc, name):
+    if len(matrix) != lc.rows or any(len(row) != lc.columns for row in matrix):
+        raise ValueError(f"{name} must be a {lc.rows} x {lc.columns} template")
 
-def _angle_fn_row(i: int, a: Tuple[float, float]) -> Tuple[float, float, float]:
-    return (-a[1] * 0.5, a[0] * 0.75, 0.0)
 
-def _reach_matrix(i: int, j: int, h: float) -> Tuple[float, float, float]:
-    return (3.75 - i * 1.5, -3.0 + j * 3.0, h)
-
-def _angle_matrix(i: int, j: int, a: Tuple[float, float]) -> Tuple[float, float, float]:
-
-    return (a[1], a[0], 0.0)
+def _k4_label_tables(design, lc, template_height, is_right):
+    rows, cols = len(design[0]), len(design)
+    active = [[(template_height[j][i] if template_height[j][i] is not None
+                else design[i][j][1]) > 0 for i in range(cols)] for j in range(rows)]
+    matrix_thumbs = sum(sum(row) for row in active[4:])
+    thumb_indices = [i for i,h in enumerate(lc.thumb_heights) if h is not None and h>0]
+    count = len(thumb_indices)
+    total_thumbs = 2*(matrix_thumbs+count)
+    labels = []
+    thumb_number = total_thumbs-matrix_thumbs if is_right else 0
+    for j,row in enumerate(active):
+        hand_row = list(reversed(row)) if is_right else row
+        number = sum(row) if is_right else 0
+        output = []
+        for enabled in hand_row:
+            if not enabled:
+                output.append("")
+            elif j<4:
+                number += 1
+                output.append(f"{chr(65+j)}{number}")
+            else:
+                thumb_number += 1
+                output.append(f"T{thumb_number}")
+        labels.append(output)
+    thumbs = [""]*len(lc.thumb_heights)
+    for order,index in enumerate(thumb_indices):
+        number = matrix_thumbs+count+1+order if is_right else matrix_thumbs+count-order
+        thumbs[index] = f"T{number}"
+    return labels, thumbs
 
 
 @_trace("_build_hand_solids")
@@ -1912,6 +2224,8 @@ def _build_hand_solids(
 
 
     boot = (lc.boot_keycap, lc.boot_stem)
+    if len(SUPPORT_ROW_PRINT_SIGNS) != lc.rows:
+        raise ValueError("Support settings must match the K4 matrix row count")
     all_solids: List[cq.Solid] = []
     n_cols = len(design)
     n_rows = len(design[0]) if n_cols > 0 else 0
@@ -1922,6 +2236,7 @@ def _build_hand_solids(
     _thumb_sweep = thumb_sweep if thumb_sweep is not None else [(0.0, 0.0)] * 4
     _thumb_face_tilt = thumb_face_tilt if thumb_face_tilt is not None else [lc.face_tilt] * 4
 
+    _label_template = _key_height
     if is_right:
 
 
@@ -1931,27 +2246,27 @@ def _build_hand_solids(
         _thumb_sweep = [(pitch, -yaw) for pitch, yaw in _thumb_sweep]
 
 
-    _LABELS_LEFT = [
-        ["A1",  "A2",  "A3",  "A4",  "A5",  "A6",  ""],
-        ["B1",  "B2",  "B3",  "B4",  "B5",  "B6",  ""],
-        ["C1",  "C2",  "C3",  "C4",  "C5",  "C6",  ""],
-        ["D1",  "D2",  "D3",  "D4",  "D5",  "D6",  "D7"],
-        ["",    "",    "T1",  "T2",  "",    "",    ""],
-    ]
-    _LABELS_RIGHT = [
-        ["",    "A7",  "A8",  "A9",  "A10", "A11", "A12"],
-        ["",    "B7",  "B8",  "B9",  "B10", "B11", "B12"],
-        ["",    "C7",  "C8",  "C9",  "C10", "C11", "C12"],
-        ["D8",  "D9",  "D10", "D11", "D12", "D13", "D14"],
-        ["",    "",    "",    "T9",  "T10", "",    ""],
-    ]
-    _LABELS_MATRIX = _LABELS_RIGHT if is_right else _LABELS_LEFT
+    _LABELS_MATRIX, _THUMB_LABELS = _k4_label_tables(
+        design, lc, _label_template, is_right)
 
-
-    _THUMB_LABELS_LEFT  = ["T5", "T4", "T3", ""]
-    _THUMB_LABELS_RIGHT = ["T6", "T7", "T8", ""]
-    _THUMB_LABELS = _THUMB_LABELS_RIGHT if is_right else _THUMB_LABELS_LEFT
-
+    _row_supports = []
+    for j in range(n_rows):
+        heights = [(_key_height[j][i] if _key_height[j][i] is not None
+                    else design[i][j][1]) for i in range(n_cols)]
+        plans = _support_group(_key_angles[j], _key_face_tilt[j], heights,
+                               SUPPORT_ROW_PRINT_SIGNS[j])
+        _row_supports.append(plans)
+        for i, plan in enumerate(plans):
+            if plan is not None:
+                SUPPORT_ANGLE_REPORT[_LABELS_MATRIX[j][i]] = dict(plan)
+    _thumb_angles = [(_thumb_sweep[i] if i < len(_thumb_sweep) else (0.0, 0.0)) for i in range(4)]
+    _thumb_tilts = [(_thumb_face_tilt[i] if i < len(_thumb_face_tilt) else lc.face_tilt) for i in range(4)]
+    _thumb_heights = [(lc.thumb_heights[i] if i < len(lc.thumb_heights) else lc.thumb_height) for i in range(4)]
+    _thumb_supports = _support_group(_thumb_angles, _thumb_tilts, _thumb_heights,
+                                     SUPPORT_THUMB_PRINT_SIGN)
+    for i, plan in enumerate(_thumb_supports):
+        if plan is not None:
+            SUPPORT_ANGLE_REPORT[_THUMB_LABELS[i]] = dict(plan)
 
     for i in range(n_cols):
         for j in range(n_rows):
@@ -1980,9 +2295,12 @@ def _build_hand_solids(
 
             _is_homing = ((not is_right and j == 2 and i == 4)
                           or (is_right and j == 2 and i == 2))
+            _runtime_note(f"[Ergohaven] Building {_label_sym}: H={h:g}, pitch={pitch:g}, yaw={yaw:g}, face_tilt={_face_tilt:g}")
             parts = build_keycap(kc, sc, fo, fa, lc.dimple_depth, kc.slices, 1.0, boot,
                                  face_tilt=_face_tilt,
-                                 inner_label=_label_sym, homing_bump=_is_homing)
+                                 inner_label=_label_sym, homing_bump=_is_homing,
+                                 support_angle=_row_supports[j][i]["angle"],
+                                 support_direction=_row_supports[j][i]["direction"])
 
             dx = i * lc.unit
             dy = j * -lc.unit
@@ -2009,9 +2327,12 @@ def _build_hand_solids(
         _thumb_label = _THUMB_LABELS[idx] if idx < len(_THUMB_LABELS) else ""
 
         _is_homing_thumb = idx == 1
+        _runtime_note(f"[Ergohaven] Building {_thumb_label}: H={thumb_h:g}, pitch={tp:g}, yaw={ty:g}, face_tilt={_thumb_face:g}")
         parts = build_keycap(kc, sc, fo, fa, 0.0, kc.slices, 1.0, boot,
                              face_tilt=_thumb_face,
-                             inner_label=_thumb_label, homing_bump=_is_homing_thumb)
+                             inner_label=_thumb_label, homing_bump=_is_homing_thumb,
+                             support_angle=_thumb_supports[idx]["angle"],
+                             support_direction=_thumb_supports[idx]["direction"])
         dx = base_x + idx * step_x
         for s in parts:
             all_solids.append(translate_solid(s, dx, thumb_y, 0))
@@ -2027,7 +2348,11 @@ def _build_hand_solids(
             fo = (0.0, 0.0, h)
             _fn_angles = _key_angles[0][i] if (len(_key_angles) > 0 and i < len(_key_angles[0])) else (0.0, 0.0)
             fa = (_fn_angles[0], _fn_angles[1], 0.0)
-            parts = build_keycap(kc, sc, fo, fa, lc.dimple_depth, kc.slices, 1.0, boot)
+            parts = build_keycap(kc, sc, fo, fa, lc.dimple_depth, kc.slices, 1.0, boot,
+                                 face_tilt=_key_face_tilt[0][i],
+                                 inner_label="F"+_LABELS_MATRIX[0][i][1:],
+                                 support_angle=_row_supports[0][i]["angle"],
+                                 support_direction=_row_supports[0][i]["direction"])
             fn_dy = lc.unit
             for s in parts:
                 all_solids.append(translate_solid(s, i * lc.unit, fn_dy, 0))
@@ -2050,6 +2375,19 @@ def build_layout(
 ) -> cq.Workplane:
 
 
+    SUPPORT_ANGLE_REPORT.clear()
+    if sidemask not in (1,2,3):
+        raise ValueError("sidemask must be 1, 2, or 3")
+    if not math.isfinite(lc.unit) or lc.unit<=0:
+        raise ValueError("LayoutConfig.unit must be finite and positive")
+    key_angles = KEY_ANGLES if key_angles is None else key_angles
+    key_height = KEY_HEIGHT if key_height is None else key_height
+    key_face_tilt = KEY_FACE_TILT if key_face_tilt is None else key_face_tilt
+    thumb_sweep = THUMB_SWEEP if thumb_sweep is None else thumb_sweep
+    thumb_face_tilt = THUMB_FACE_TILT if thumb_face_tilt is None else thumb_face_tilt
+    for matrix,name in ((key_angles,"KEY_ANGLES"),(key_height,"KEY_HEIGHT"),
+                         (key_face_tilt,"KEY_FACE_TILT")):
+        _validate_k4_matrix(matrix, lc, name)
     design = sweep_design(lc)
     all_solids: List[cq.Solid] = []
 
@@ -2107,6 +2445,17 @@ def export_stl(wp: cq.Workplane, path: str) -> None:
     print(f"Exported: {path}")
 
 
+def _runtime_note(message: str) -> None:
+    print(message, flush=True)
+    editor_log = globals().get("log")
+    if callable(editor_log):
+        try:
+            editor_log(message)
+        except Exception:
+
+            pass
+
+
 def _is_cq_editor() -> bool:
 
     try:
@@ -2123,49 +2472,54 @@ def _is_cq_editor() -> bool:
 
 
 def _show(result: cq.Workplane, name: str = "ergohaven") -> None:
-
-    try:
-        show_object(result, name=name, options={"alpha": 0.0})
+    editor_show = globals().get("show_object")
+    if callable(editor_show):
+        editor_show(result, name=name, options={"alpha": 0.0})
         return
-    except NameError:
-        pass
     try:
         from ocp_vscode import show
-        show(result, names=[name])
-    except Exception:
-        pass
+    except ImportError as exc:
+        raise RuntimeError("No CAD viewer is available: show_object or ocp_vscode required") from exc
+    show(result, names=[name])
 
 
 if _is_cq_editor():
     import traceback as _tb
+    import sys as _runtime_sys
+    _runtime_note(
+        f"[Ergohaven] Python {_runtime_sys.version.split()[0]} | "
+        f"CadQuery {getattr(cq, '__version__', 'unknown')} | "
+        f"OCP {getattr(_runtime_sys.modules.get('OCP'), '__version__', 'unknown')}"
+    )
     _preset = _QUALITY_PRESETS.get(QUALITY, _QUALITY_PRESETS["production"])
     _kc = KeycapConfig(slices=_preset["slices"])
-    print(f"[Ergohaven] MODE={MODE!r}, QUALITY={QUALITY!r} (slices={_kc.slices}), INCLUDE_FN_ROW={INCLUDE_FN_ROW}")
+    _runtime_note(f"[Ergohaven] MODE={MODE!r}, QUALITY={QUALITY!r} (slices={_kc.slices}), INCLUDE_FN_ROW={INCLUDE_FN_ROW}")
     try:
         if MODE == "single":
             _result = build_test_keycap(_kc)
-            print(f"[Ergohaven] single keycap built OK")
+            _runtime_note(f"[Ergohaven] single keycap built OK")
             _show(_result, "test_keycap")
         elif MODE == "left":
-            print("[Ergohaven] building left hand layout...")
+            _runtime_note("[Ergohaven] building left hand layout...")
             _result = build_layout(1, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT)
-            print(f"[Ergohaven] left hand built OK, solids: {len(_result.solids().vals())}")
+            _runtime_note(f"[Ergohaven] left hand built OK, solids: {len(_result.solids().vals())}")
             _show(_result, "left_hand")
         elif MODE == "right":
-            print("[Ergohaven] building right hand layout...")
+            _runtime_note("[Ergohaven] building right hand layout...")
             _result = build_layout(2, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT)
-            print(f"[Ergohaven] right hand built OK, solids: {len(_result.solids().vals())}")
+            _runtime_note(f"[Ergohaven] right hand built OK, solids: {len(_result.solids().vals())}")
             _show(_result, "right_hand")
         elif MODE == "both":
-            print("[Ergohaven] building both hands layout...")
+            _runtime_note("[Ergohaven] building both hands layout...")
             _result = build_layout(3, INCLUDE_FN_ROW, _kc, key_angles=KEY_ANGLES, key_height=KEY_HEIGHT, key_face_tilt=KEY_FACE_TILT, thumb_sweep=THUMB_SWEEP, thumb_face_tilt=THUMB_FACE_TILT)
-            print(f"[Ergohaven] both hands built OK, solids: {len(_result.solids().vals())}")
+            _runtime_note(f"[Ergohaven] both hands built OK, solids: {len(_result.solids().vals())}")
             _show(_result, "ergohaven")
         else:
-            print(f"[Ergohaven] Unknown MODE: {MODE!r}")
+            _runtime_note(f"[Ergohaven] Unknown MODE: {MODE!r}")
     except Exception as _e:
-        print(f"[Ergohaven] ERROR: {_e}")
-        _tb.print_exc()
+        _runtime_note(f"[Ergohaven] ERROR: {_e}")
+        _runtime_note(_tb.format_exc())
+        raise
     finally:
         _finalize_runtime_notes()
 
@@ -2174,14 +2528,16 @@ elif __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Ergohaven Keycaps v2 (CadQuery)")
     parser.add_argument("--mode", choices=["single", "left", "right", "both"],
-                        default="single", help="Generation mode")
+                        default=MODE, help="Generation mode")
     parser.add_argument("--quality", choices=["draft", "production"],
                         default="production", help="Quality (draft=preview, production=export)")
     parser.add_argument("--fn-row", action="store_true", help="Include the F-row")
+
     parser.add_argument("--output", default=None, help="Output file (STEP/STL)")
     parser.add_argument("--slices", type=int, default=None,
                         help="Slice count override")
     args = parser.parse_args()
+
 
     preset = _QUALITY_PRESETS.get(args.quality, _QUALITY_PRESETS["production"])
     _slices = args.slices if args.slices is not None else preset["slices"]

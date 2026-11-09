@@ -43,7 +43,7 @@ Sculpt can export both STL files for printing and STEP files for further CAD edi
 
 ### CQ-Editor
 
-1. Open `Sculpt_keycaps_v1.py` in CQ-Editor.
+1. Open `Sculpt_keycaps_v2.py` in CQ-Editor.
 2. Edit the main parameters at the top of the file.
 3. Set:
    - `MODE = "single" | "left" | "right" | "both"`
@@ -55,15 +55,15 @@ Sculpt can export both STL files for printing and STEP files for further CAD edi
 ### CLI
 
 ```bash
-python Sculpt_keycaps_v1.py --mode single --quality production --output test_keycap.step
-python Sculpt_keycaps_v1.py --mode left --quality production --output left_hand.step
-python Sculpt_keycaps_v1.py --mode both --quality draft --fn-row --output sculpt_full.step
+python Sculpt_keycaps_v2.py --mode single --quality production --output test_keycap.step
+python Sculpt_keycaps_v2.py --mode left --quality production --output left_hand.step
+python Sculpt_keycaps_v2.py --mode both --quality draft --fn-row --output sculpt_full.step
 ```
 
 You can also override the quality preset manually:
 
 ```bash
-python Sculpt_keycaps_v1.py --mode left --slices 20 --output left_hand.step
+python Sculpt_keycaps_v2.py --mode left --slices 20 --output left_hand.step
 ```
 
 ## Main Parameter Groups
